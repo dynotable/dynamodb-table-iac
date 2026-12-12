@@ -1,10 +1,9 @@
 # dynamodb-table-iac
 
-Export a DynamoDB table definition as runnable infrastructure code. Feed it the
-JSON that `aws dynamodb describe-table` prints (plus, optionally,
-`describe-time-to-live`) and get back Terraform (`aws_dynamodb_table`), AWS CDK
-(`TableV2`) or CloudFormation (`AWS::DynamoDB::GlobalTable`) — global-table
-replicas included. Zero dependencies.
+Generate infrastructure code from the JSON output of `aws dynamodb describe-table`
+and, optionally, `describe-time-to-live`. The output can be Terraform
+(`aws_dynamodb_table`), AWS CDK (`TableV2`), or CloudFormation
+(`AWS::DynamoDB::GlobalTable`), including global-table replicas. Zero dependencies.
 
 ## Install
 
@@ -29,59 +28,59 @@ emitCdk(input);                                  // a complete CDK app on TableV
 emitCloudFormation(input, {syntax: 'yaml'});     // or {syntax: 'json'}
 ```
 
-Every emitter returns `{ok: true, code}` or `{ok: false, reason}` — a reason is
-one English sentence naming what could not be represented and how to fix it.
+Every emitter returns `{ok: true, code}` or `{ok: false, reason}`. The reason
+names the unsupported setting and tells you how to fix it in one sentence.
 
 ## What is emitted
 
 Key schema and the attribute definitions the emitted keys reference, billing
 mode and throughput (table and per-index), global and local secondary indexes,
-TTL, deletion protection, streams, SSE (KMS, without a key ARN — see below),
+TTL, deletion protection, streams, SSE (KMS with an AWS-managed key),
 table class, on-demand maximum throughput, vector indexes where the target
 supports them, and global-table replicas (regions, consistency mode, witness,
 per-replica overrides where the target can express them).
 
 ## What is not emitted
 
-Stated in the header of every generated file, with the consequence of applying
-it over the live table:
+The header of each generated file lists the omitted settings and what happens
+if you apply the configuration to the live table.
 
-- point-in-time recovery, tags, auto-scaling policies (a capacity snapshot is
-  emitted instead), warm throughput, contributor insights, Kinesis streaming
-  destinations and resource policies — `DescribeTable` does not return them;
-- the KMS key ARN of an SSE-encrypted table — `DescribeTable` cannot tell an
-  AWS-managed key from a customer-managed one, so the config uses the
-  AWS-managed key and the live ARN is left in a comment;
-- settings of non-home replicas that are never synchronized (their deletion
-  protection, PITR, tags) and replicas that belong to another account;
-- replicas in the `DELETING` state.
+- `DescribeTable` omits point-in-time recovery, tags, auto-scaling policies,
+  warm throughput, contributor insights, Kinesis streaming destinations, and
+  resource policies. The emitter includes a snapshot of the current capacity.
+- `DescribeTable` cannot distinguish between AWS-managed and customer-managed
+  KMS keys for an SSE-encrypted table. The configuration uses the AWS-managed
+  key and includes the live key ARN in a comment.
+- The emitter omits deletion protection, PITR, and tags for replicas outside
+  the home region because those settings do not synchronize. It omits
+  replicas in other accounts and replicas in the `DELETING` state.
 
 ## Per-target notes
 
-- **Terraform** — the AWS provider has no DynamoDB vector-index support, so a
-  vector index becomes a `# NOT EMITTED` comment carrying its definition.
-- **AWS CDK** — `TableV2` requires auto-scaled write capacity on a provisioned
+- **Terraform** puts the definition of each vector index in a `# NOT EMITTED`
+  comment because the AWS provider has no DynamoDB vector-index support.
+- **AWS CDK** uses `TableV2`, which requires auto-scaled write capacity on a provisioned
   table (min = max = the current WCU is emitted), applies the table's deletion
-  protection to every replica, and puts a stream on strong-consistency tables;
-  a strong-consistency region set outside one of CDK's region groups is
-  refused rather than emitted as code that will not synthesize.
-- **CloudFormation** — always `AWS::DynamoDB::GlobalTable` (a single-region
-  table is one replica), matching the CDK output resource for resource.
+  protection to every replica, and puts a stream on strong-consistency tables.
+  The emitter rejects a strong-consistency region set outside CDK's region groups.
+- **CloudFormation** uses `AWS::DynamoDB::GlobalTable` even for a single-region
+  table, which has one replica. Its resources match the CDK output.
 
 ## Verification
 
-Every golden output in `tests/golden/` is hand-written and then checked by the
-real tool in CI:
+We write the expected outputs in `tests/golden/` by hand. CI runs each one
+through its target tool.
 
-- **Terraform** — `terraform plan` on hashicorp/aws 6.29 and 6.66 against a
-  local `DescribeTable` stub, with the planned values compared to an
-  expectation derived independently from the raw fixture; `terraform fmt -check`.
-- **AWS CDK** — `tsc --strict` and a synth of every golden; the one
-  `AWS::DynamoDB::GlobalTable` must equal the CloudFormation golden.
-- **CloudFormation** — `cfn-lint`, plus a YAML 1.1 (PyYAML) parse of every
-  YAML golden compared with the emitter's JSON form. `aws cloudformation
-  validate-template --template-body file://<golden>` is the manual, credentialed
-  check; it is not run in CI.
+- Terraform runs `terraform plan` with hashicorp/aws 6.29 and 6.66 against a
+  local `DescribeTable` stub. The check compares planned values with expected
+  values derived independently from the raw fixture and runs `terraform fmt -check`.
+- The AWS CDK check runs `tsc --strict` and synthesizes each expected output.
+  The resulting `AWS::DynamoDB::GlobalTable` must match the CloudFormation golden.
+- The CloudFormation check runs `cfn-lint` and parses each YAML golden with
+  PyYAML as YAML 1.1 to compare it with the emitter's JSON output. You can run
+  `aws cloudformation
+  validate-template --template-body file://<golden>` manually. This check
+  requires AWS credentials and runs outside CI.
 
 Run them locally with `pnpm validate:terraform --provider 6.66.0` (needs
 `terraform`), `pnpm --dir validate/cdk install && pnpm validate:cdk`, and
@@ -89,11 +88,10 @@ Run them locally with `pnpm validate:terraform --provider 6.66.0` (needs
 
 ## Input contract
 
-The input is the wire shape as the AWS CLI prints it — PascalCase
-`DescribeTable` output, optionally with `DescribeTimeToLive` output and the
-region the table was described in. `parseDescribeTableJson` accepts the CLI's
-`{"Table": …}` envelope or a bare table. The table's own region is read from
-`TableArn` when it carries a real one; a DynamoDB Local capture (`ddblocal`)
-falls back to the given region, and without one the output is region-less.
-Attribute and index names are arbitrary UTF-8 and are escaped for each target;
-a name can never close a string or a comment in the generated file.
+Use the PascalCase `DescribeTable` output from the AWS CLI. You can also pass
+`DescribeTimeToLive` output and the region where the CLI described the table.
+`parseDescribeTableJson` accepts the CLI's `{"Table": …}` envelope or a bare
+table. If `TableArn` has an AWS region, the emitter uses it. For a DynamoDB
+Local capture (`ddblocal`), it uses the region you pass, if any. The emitter
+escapes UTF-8 attribute and index names for each target so a name cannot end a
+string or comment in the generated file.
